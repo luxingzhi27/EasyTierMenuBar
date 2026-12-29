@@ -1,148 +1,466 @@
 import AppKit
 import SwiftUI
 
+struct MenuBarSectionHeights: Equatable {
+    var service: CGFloat = 0
+    var nodes: CGFloat = 0
+    var topology: CGFloat = 0
+}
+
+struct PanelExpansionRequest: Equatable {
+    var disclosures: [PanelDisclosure: CGFloat]
+    var targetWindowHeight: CGFloat
+}
+
+struct PanelSizeMetrics: Equatable {
+    var bodyNaturalHeight: CGFloat = 0
+    var chromeHeight: CGFloat = 0
+    var sectionHeights = MenuBarSectionHeights()
+}
+
+@MainActor
+final class PanelViewportState: ObservableObject {
+    @Published var maxWindowHeight: CGFloat
+
+    init(maxWindowHeight: CGFloat = 760) {
+        self.maxWindowHeight = maxWindowHeight
+    }
+}
+
 struct MenuBarView: View {
     @ObservedObject var monitor: ServiceMonitor
+    @ObservedObject var settings: AppSettings
     @ObservedObject var disclosureMotion: PanelDisclosureMotion
-    let animatePanelExpansion: (PanelDisclosure, CGFloat) -> Void
+    @ObservedObject var viewportState: PanelViewportState
+    let animatePanelExpansion: (PanelExpansionRequest) -> Void
+    let onTogglePin: () -> Void
+    let onOpenSettings: () -> Void
+    let onMetricsChange: (PanelSizeMetrics) -> Void
+
+    @Environment(\.colorScheme) private var systemColorScheme
+    @State private var measuredHeaderHeight: CGFloat = 26
+    @State private var measuredFooterHeight: CGFloat = 32
+    @State private var measuredErrorHeight: CGFloat = 0
+    @State private var serviceDetailHeight: CGFloat = 120
+    @State private var nodesDetailHeight: CGFloat = 176
+    @State private var topologyDetailHeight: CGFloat = 276
+    @State private var didInitialSync = false
+
+    private var measuredChromeHeight: CGFloat {
+        measuredHeaderHeight + measuredFooterHeight + 12 + PanelLayoutMetrics.panelPadding * 2
+    }
+
+    private var effectiveColorScheme: ColorScheme {
+        settings.appearance.colorScheme ?? systemColorScheme
+    }
+
+    private var palette: PanelPalette {
+        PanelPalette(
+            colorScheme: effectiveColorScheme,
+            style: settings.panelStyle,
+            preset: settings.colorPalette,
+            intensity: settings.colorIntensity
+        )
+    }
+
+    private var maxBodyViewportHeight: CGFloat {
+        max(260, viewportState.maxWindowHeight - measuredChromeHeight)
+    }
+
+    private var currentBodyHeight: CGFloat {
+        let baseHeaders = PanelLayoutMetrics.rowHeaderHeight * 3 + PanelLayoutMetrics.cardSpacing * 2
+        let errorPart = monitor.errorMessage != nil ? (measuredErrorHeight + PanelLayoutMetrics.cardSpacing) : 0
+        return baseHeaders
+            + errorPart
+            + disclosureMotion.presentation.serviceHeight
+            + disclosureMotion.presentation.nodesHeight
+            + disclosureMotion.presentation.topologyHeight
+    }
+
+    private var naturalExpandedBodyHeight: CGFloat {
+        let baseHeaders = PanelLayoutMetrics.rowHeaderHeight * 3 + PanelLayoutMetrics.cardSpacing * 2
+        let errorPart = monitor.errorMessage != nil ? (measuredErrorHeight + PanelLayoutMetrics.cardSpacing) : 0
+        return baseHeaders
+            + errorPart
+            + (monitor.serviceExpanded ? serviceDetailHeight : 0)
+            + (monitor.nodesExpanded ? nodesDetailHeight : 0)
+            + (monitor.topologyExpanded ? topologyDetailHeight : 0)
+    }
+
+    private var displayedBodyHeight: CGFloat {
+        min(currentBodyHeight, maxBodyViewportHeight)
+    }
 
     var body: some View {
-        TopPinnedColumnLayout(spacing: 6) {
+        VStack(spacing: 6) {
             header
-            serviceCard
-            nodesCard
-            topologyCard
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(key: HeaderHeightKey.self, value: geo.size.height)
+                    }
+                }
 
-            if let message = monitor.errorMessage {
-                inlineMessage(message, symbol: "exclamationmark.triangle.fill")
+            ScrollView(.vertical, showsIndicators: false) {
+                TopPinnedColumnLayout(spacing: PanelLayoutMetrics.cardSpacing) {
+                    serviceCard
+                    nodesCard
+                    topologyCard
+
+                    if let message = monitor.errorMessage {
+                        inlineErrorCard(message)
+                            .background {
+                                GeometryReader { geo in
+                                    Color.clear.preference(key: ErrorHeightKey.self, value: geo.size.height)
+                                }
+                            }
+                    }
+                }
             }
+            .frame(height: max(1, displayedBodyHeight))
 
-            serviceControls
-            utilityFooter
+            serviceControlsFooter
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(key: FooterHeightKey.self, value: geo.size.height)
+                    }
+                }
         }
-        .padding(6)
-        .frame(width: 392)
-        .background(Color.primary.opacity(0.018))
+        .padding(PanelLayoutMetrics.panelPadding)
+        .frame(width: PanelLayoutMetrics.panelWidth)
+        .preferredColorScheme(settings.appearance.colorScheme)
+        .onPreferenceChange(HeaderHeightKey.self) { headerH in
+            updateChromeHeight(header: headerH, footer: nil)
+        }
+        .onPreferenceChange(FooterHeightKey.self) { footerH in
+            updateChromeHeight(header: nil, footer: footerH)
+        }
+        .onPreferenceChange(ErrorHeightKey.self) { errH in
+            if abs(measuredErrorHeight - errH) > 0.4 {
+                measuredErrorHeight = errH
+                publishMetrics()
+            }
+        }
+        .onPreferenceChange(SectionDetailHeightKey.self) { dict in
+            if let s = dict[.service], abs(serviceDetailHeight - s) > 0.4 {
+                serviceDetailHeight = s
+                if monitor.serviceExpanded {
+                    disclosureMotion.synchronize(.service, to: s)
+                }
+            }
+            if let n = dict[.nodes], abs(nodesDetailHeight - n) > 0.4 {
+                nodesDetailHeight = n
+                if monitor.nodesExpanded {
+                    disclosureMotion.synchronize(.nodes, to: n)
+                }
+            }
+            if let t = dict[.topology], abs(topologyDetailHeight - t) > 0.4 {
+                topologyDetailHeight = t
+                if monitor.topologyExpanded {
+                    disclosureMotion.synchronize(.topology, to: t)
+                }
+            }
+            publishMetrics()
+        }
         .onAppear {
-            disclosureMotion.synchronize(
-                .nodes,
-                to: monitor.nodesExpanded ? nodesDetailHeight : 0
-            )
-            disclosureMotion.synchronize(
-                .topology,
-                to: monitor.topologyExpanded ? topologyDetailHeight : 0
-            )
+            syncDisclosuresIfNeeded()
         }
-        .onChange(of: nodesDetailHeight) { height in
-            disclosureMotion.synchronize(.nodes, to: monitor.nodesExpanded ? height : 0)
+        .onChange(of: monitor.serviceExpanded) { expanded in
+            disclosureMotion.synchronize(.service, to: expanded ? serviceDetailHeight : 0)
+            publishMetrics()
+        }
+        .onChange(of: monitor.nodesExpanded) { expanded in
+            disclosureMotion.synchronize(.nodes, to: expanded ? nodesDetailHeight : 0)
+            publishMetrics()
+        }
+        .onChange(of: monitor.topologyExpanded) { expanded in
+            disclosureMotion.synchronize(.topology, to: expanded ? topologyDetailHeight : 0)
+            publishMetrics()
         }
     }
+
+    private func syncDisclosuresIfNeeded() {
+        guard !didInitialSync else { return }
+        didInitialSync = true
+        disclosureMotion.synchronize(.service, to: monitor.serviceExpanded ? serviceDetailHeight : 0)
+        disclosureMotion.synchronize(.nodes, to: monitor.nodesExpanded ? nodesDetailHeight : 0)
+        disclosureMotion.synchronize(.topology, to: monitor.topologyExpanded ? topologyDetailHeight : 0)
+        publishMetrics()
+    }
+
+    private func updateChromeHeight(header: CGFloat?, footer: CGFloat?) {
+        var changed = false
+        if let header, abs(measuredHeaderHeight - header) > 0.5 {
+            measuredHeaderHeight = header
+            changed = true
+        }
+        if let footer, abs(measuredFooterHeight - footer) > 0.5 {
+            measuredFooterHeight = footer
+            changed = true
+        }
+        if changed {
+            publishMetrics()
+        }
+    }
+
+    private func targetWindowHeight(
+        serviceExpanded: Bool,
+        nodesExpanded: Bool,
+        topologyExpanded: Bool
+    ) -> CGFloat {
+        let baseHeaders = PanelLayoutMetrics.rowHeaderHeight * 3 + PanelLayoutMetrics.cardSpacing * 2
+        let errorPart = monitor.errorMessage != nil ? (measuredErrorHeight + PanelLayoutMetrics.cardSpacing) : 0
+        let targetBody = baseHeaders
+            + errorPart
+            + (serviceExpanded ? serviceDetailHeight : 0)
+            + (nodesExpanded ? nodesDetailHeight : 0)
+            + (topologyExpanded ? topologyDetailHeight : 0)
+        let cappedBody = min(targetBody, maxBodyViewportHeight)
+        return measuredChromeHeight + cappedBody
+    }
+
+    private func publishMetrics() {
+        onMetricsChange(
+            PanelSizeMetrics(
+                bodyNaturalHeight: naturalExpandedBodyHeight,
+                chromeHeight: measuredChromeHeight,
+                sectionHeights: MenuBarSectionHeights(
+                    service: serviceDetailHeight,
+                    nodes: nodesDetailHeight,
+                    topology: topologyDetailHeight
+                )
+            )
+        )
+    }
+
+    // MARK: - Top Header
 
     private var header: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(monitor.health.color)
-                .frame(width: 6, height: 6)
-                .shadow(color: monitor.health.color.opacity(0.45), radius: 3)
+        let dotColor = palette.severityTint(for: monitor.health.severity)
 
-            Text("EASYTIER · LIVE")
-                .font(.system(size: 10, weight: .semibold, design: .rounded))
-                .tracking(1.05)
-                .foregroundStyle(.secondary)
+        return HStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+                    .shadow(color: dotColor.opacity(0.65), radius: 3.5)
 
-            Spacer()
+                Text("EASYTIER · LIVE")
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .tracking(1.1)
+                    .foregroundStyle(palette.secondaryText)
 
-            if let lastUpdated = monitor.lastUpdated {
-                Text(lastUpdated, style: .time)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.tertiary)
+                if let domain = monitor.serviceDomain {
+                    Text(domain.shortName)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(palette.captionText)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(palette.trackFill, in: Capsule())
+                }
+
+                Spacer(minLength: 4)
+            }
+            .contentShape(Rectangle())
+            .help("双击展开或收起全部模块")
+            .onTapGesture(count: 2) {
+                toggleAllWithAnimation()
             }
 
-            Button {
-                monitor.refreshNow()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 10, weight: .semibold))
-                    .rotationEffect(monitor.isRefreshing ? .degrees(360) : .zero)
-                    .animation(
-                        monitor.isRefreshing
-                            ? .linear(duration: 0.8).repeatForever(autoreverses: false)
-                            : .default,
-                        value: monitor.isRefreshing
+            HStack(spacing: 2) {
+                Button {
+                    monitor.refreshNow()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                        .rotationEffect(monitor.isRefreshing ? .degrees(360) : .zero)
+                        .animation(
+                            monitor.isRefreshing
+                                ? .linear(duration: 0.75).repeatForever(autoreverses: false)
+                                : .default,
+                            value: monitor.isRefreshing
+                        )
+                }
+                .buttonStyle(QuickIconButtonStyle(tint: palette.secondaryText, active: false, palette: palette))
+                .help("立即刷新")
+                .disabled(monitor.isRefreshing)
+
+                Button {
+                    onTogglePin()
+                } label: {
+                    Image(systemName: monitor.isPanelPinned ? "pin.fill" : "pin")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(
+                    QuickIconButtonStyle(
+                        tint: palette.secondaryText,
+                        active: monitor.isPanelPinned,
+                        palette: palette
                     )
-                    .frame(width: 22, height: 18)
+                )
+                .help(monitor.isPanelPinned ? "取消钉住面板" : "钉住为悬浮窗（可拖动）")
+
+                Button {
+                    onOpenSettings()
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(QuickIconButtonStyle(tint: palette.secondaryText, active: false, palette: palette))
+                .help("偏好设置")
             }
-            .buttonStyle(.plain)
-            .help("立即刷新")
-            .disabled(monitor.isRefreshing)
         }
         .padding(.horizontal, 8)
-        .frame(height: 24)
+        .frame(height: 26)
     }
+
+    // MARK: - Service / Local Node Card
 
     private var serviceCard: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 11) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(monitor.health.color.opacity(0.13))
-                    Image(systemName: monitor.health.symbolName)
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(monitor.health.color)
-                }
-                .frame(width: 36, height: 36)
+        let accent = palette.severityTint(for: monitor.health.severity)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("EasyTier 服务")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(monitor.health.detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 8)
-
-                VStack(alignment: .trailing, spacing: 3) {
-                    Text(monitor.health.title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(monitor.health.color)
-                    Text(monitor.pid.map { "PID \($0)" } ?? "PID —")
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                }
+        return TopPinnedColumnLayout(spacing: 0) {
+            ServiceCardHeader(
+                monitor: monitor,
+                palette: palette,
+                accent: accent,
+                expanded: monitor.serviceExpanded
+            ) {
+                let nextExpanded = !monitor.serviceExpanded
+                animatePanelExpansion(
+                    PanelExpansionRequest(
+                        disclosures: [.service: nextExpanded ? serviceDetailHeight : 0],
+                        targetWindowHeight: targetWindowHeight(
+                            serviceExpanded: nextExpanded,
+                            nodesExpanded: monitor.nodesExpanded,
+                            topologyExpanded: monitor.topologyExpanded
+                        )
+                    )
+                )
+                monitor.toggleServiceExpansion()
             }
-            .padding(10)
 
-            Rectangle()
-                .fill(Color.primary.opacity(0.065))
-                .frame(height: 0.5)
+            RevealViewportLayout(height: disclosureMotion.presentation.serviceHeight) {
+                VStack(spacing: 8) {
+                    Rectangle()
+                        .fill(palette.rowSeparator(for: .service, accentOverride: accent))
+                        .frame(height: 0.75)
+
+                    MetricDetailGrid(
+                        items: localServiceTiles,
+                        palette: palette,
+                        onCopy: { monitor.copyToPasteboard($0) }
+                    )
+                }
                 .padding(.horizontal, 10)
-
-            HStack(spacing: 0) {
-                metric(title: "本机地址", value: monitor.localPeer?.ipv4 ?? "—", monospaced: true)
-                metricDivider
-                metric(title: "在线节点", value: "\(monitor.remotePeers.count)")
-                metricDivider
-                metric(title: "连接方式", value: connectionSummary)
+                .padding(.bottom, 10)
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: SectionDetailHeightKey.self,
+                            value: [.service: geo.size.height]
+                        )
+                    }
+                }
             }
-            .padding(.vertical, 8)
+            .opacity(disclosureMotion.presentation.serviceHeight > 1 ? 1 : 0)
+            .clipped()
+            .allowsHitTesting(monitor.serviceExpanded)
+            .accessibilityHidden(!monitor.serviceExpanded)
+            .transaction { transaction in
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
         }
-        .panelCard(tint: monitor.health.color.opacity(0.018))
+        .themedCard(palette: palette, module: .service, accentOverride: accent)
     }
 
+    private var localServiceTiles: [DetailTileItem] {
+        let local = monitor.localPeer
+        let localIP = local?.cleanIPv4 ?? "—"
+        let pidText = monitor.pid.map(String.init) ?? "—"
+        let domainText = monitor.serviceDomain?.shortName ?? "未检测到"
+        let summaryText = monitor.remotePeers.isEmpty
+            ? "无远程节点"
+            : "\(monitor.directPeersCount) 直连 · \(monitor.relayedPeersCount) 中继"
+
+        return [
+            DetailTileItem(
+                id: "local-ip",
+                label: "本机 IP",
+                value: localIP,
+                valueColor: local != nil ? palette.directTint : palette.captionText,
+                copyValue: local?.cleanIPv4
+            ),
+            DetailTileItem(
+                id: "local-cidr",
+                label: "子网 CIDR",
+                value: local?.cleanCIDR ?? "—"
+            ),
+            DetailTileItem(
+                id: "local-nat",
+                label: "NAT 类型",
+                value: local?.cleanNATType ?? "—",
+                valueColor: natColor(local?.cleanNATType)
+            ),
+            DetailTileItem(
+                id: "local-version",
+                label: "核心版本",
+                value: local?.cleanVersion ?? "—"
+            ),
+            DetailTileItem(
+                id: "service-pid",
+                label: "服务 PID",
+                value: pidText
+            ),
+            DetailTileItem(
+                id: "service-domain",
+                label: "托管方式",
+                value: domainText,
+                monospaced: false
+            ),
+            DetailTileItem(
+                id: "route-summary",
+                label: "连接概况",
+                value: summaryText,
+                monospaced: false,
+                span: 2
+            ),
+        ]
+    }
+
+    // MARK: - Nodes Card
+
     private var nodesCard: some View {
-        TopPinnedColumnLayout(spacing: 0) {
-            moduleHeader(
-                title: "节点",
-                symbol: "server.rack",
-                accent: .blue,
-                summary: monitor.remotePeers.isEmpty ? "暂无连接" : "\(monitor.remotePeers.count) 个在线",
+        let accent = palette.moduleTint(for: .nodes)
+        let summary: String = {
+            if monitor.remotePeers.isEmpty {
+                return monitor.health == .running ? "暂无节点" : "不可用"
+            }
+            if monitor.relayedPeersCount == 0 {
+                return "\(monitor.remotePeers.count) 直连"
+            }
+            return "\(monitor.directPeersCount) 直连 · \(monitor.relayedPeersCount) 中继"
+        }()
+
+        return TopPinnedColumnLayout(spacing: 0) {
+            NodesCardHeader(
+                monitor: monitor,
+                settings: settings,
+                palette: palette,
+                accent: accent,
+                summary: summary,
                 expanded: monitor.nodesExpanded
             ) {
+                let nextExpanded = !monitor.nodesExpanded
                 animatePanelExpansion(
-                    .nodes,
-                    monitor.nodesExpanded ? 0 : nodesDetailHeight
+                    PanelExpansionRequest(
+                        disclosures: [.nodes: nextExpanded ? nodesDetailHeight : 0],
+                        targetWindowHeight: targetWindowHeight(
+                            serviceExpanded: monitor.serviceExpanded,
+                            nodesExpanded: nextExpanded,
+                            topologyExpanded: monitor.topologyExpanded
+                        )
+                    )
                 )
                 monitor.toggleNodesExpansion()
             }
@@ -150,14 +468,22 @@ struct MenuBarView: View {
             RevealViewportLayout(height: disclosureMotion.presentation.nodesHeight) {
                 VStack(spacing: 0) {
                     Rectangle()
-                        .fill(Color.primary.opacity(0.065))
-                        .frame(height: 0.5)
+                        .fill(palette.rowSeparator(for: .nodes))
+                        .frame(height: 0.75)
                         .padding(.horizontal, 10)
 
-                    nodeList
+                    nodesDetailBody
+                }
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: SectionDetailHeightKey.self,
+                            value: [.nodes: geo.size.height]
+                        )
+                    }
                 }
             }
-            .opacity(disclosureMotion.presentation.nodesHeight > 0 ? 1 : 0)
+            .opacity(disclosureMotion.presentation.nodesHeight > 1 ? 1 : 0)
             .clipped()
             .allowsHitTesting(monitor.nodesExpanded)
             .accessibilityHidden(!monitor.nodesExpanded)
@@ -166,21 +492,150 @@ struct MenuBarView: View {
                 transaction.disablesAnimations = true
             }
         }
-        .panelCard(tint: Color.blue.opacity(0.018))
+        .themedCard(palette: palette, module: .nodes)
     }
 
+    @ViewBuilder
+    private var nodesDetailBody: some View {
+        if monitor.remotePeers.isEmpty {
+            emptyState(
+                symbol: "dot.radiowaves.left.and.right",
+                message: monitor.health == .running ? "暂无远程节点接入" : "节点信息暂不可用"
+            )
+            .frame(height: 120)
+        } else {
+            VStack(spacing: 6) {
+                if monitor.remotePeers.count >= 3 || !monitor.peerSearchQuery.isEmpty {
+                    nodeFilterBar
+                }
+
+                let displayedPeers = monitor.filteredSortedRemotePeers
+                if displayedPeers.isEmpty {
+                    emptyState(symbol: "magnifyingglass", message: "无匹配节点")
+                        .frame(height: 112)
+                } else {
+                    let listContent = LazyVStack(spacing: 0) {
+                        ForEach(displayedPeers) { peer in
+                            PeerRowView(
+                                peer: peer,
+                                rate: monitor.peerRates[peer.id],
+                                relayDescription: monitor.relayDescription(for: peer),
+                                route: monitor.route(for: peer),
+                                isExpanded: monitor.expandedPeerIDs.contains(peer.id),
+                                palette: palette,
+                                onToggleExpand: { monitor.togglePeerExpanded(peer.id) },
+                                onCopy: { monitor.copyToPasteboard($0) }
+                            )
+
+                            if peer.id != displayedPeers.last?.id {
+                                Rectangle()
+                                    .fill(palette.rowSeparator(for: .nodes).opacity(0.6))
+                                    .frame(height: 0.5)
+                                    .padding(.leading, 40)
+                                    .padding(.trailing, 10)
+                            }
+                        }
+                    }
+
+                    if displayedPeers.count > 7 {
+                        ScrollView(.vertical, showsIndicators: true) {
+                            listContent
+                        }
+                        .frame(height: 340)
+                    } else {
+                        listContent
+                            .frame(minHeight: 168, alignment: .top)
+                    }
+                }
+            }
+            .padding(.top, 6)
+            .padding(.bottom, 6)
+        }
+    }
+
+    private var nodeFilterBar: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 10))
+                    .foregroundStyle(palette.captionText)
+
+                TextField("筛选节点 / IP / NAT", text: $monitor.peerSearchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.primaryText)
+
+                if !monitor.peerSearchQuery.isEmpty {
+                    Button {
+                        monitor.peerSearchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(palette.captionText)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(palette.trackFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            Menu {
+                ForEach(PeerSortOrder.allCases) { order in
+                    Button {
+                        settings.peerSortOrder = order
+                    } label: {
+                        if settings.peerSortOrder == order {
+                            Label(order.title, systemImage: "checkmark")
+                        } else {
+                            Text(order.title)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text(settings.peerSortOrder.title)
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .foregroundStyle(palette.secondaryText)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(palette.trackFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+        }
+        .padding(.horizontal, 10)
+    }
+
+    // MARK: - Topology Card
+
     private var topologyCard: some View {
-        TopPinnedColumnLayout(spacing: 0) {
-            moduleHeader(
-                title: "连接拓扑",
-                symbol: "point.3.connected.trianglepath.dotted",
-                accent: .purple,
-                summary: topologySummary,
+        let accent = palette.moduleTint(for: .topology)
+        let summary = monitor.topologyNodes.isEmpty
+            ? "暂无数据"
+            : "\(monitor.topologyNodes.count) 节点 · \(monitor.topologyEdges.count) 链路"
+
+        return TopPinnedColumnLayout(spacing: 0) {
+            TopologyCardHeader(
+                monitor: monitor,
+                palette: palette,
+                accent: accent,
+                summary: summary,
                 expanded: monitor.topologyExpanded
             ) {
+                let nextExpanded = !monitor.topologyExpanded
                 animatePanelExpansion(
-                    .topology,
-                    monitor.topologyExpanded ? 0 : topologyDetailHeight
+                    PanelExpansionRequest(
+                        disclosures: [.topology: nextExpanded ? topologyDetailHeight : 0],
+                        targetWindowHeight: targetWindowHeight(
+                            serviceExpanded: monitor.serviceExpanded,
+                            nodesExpanded: monitor.nodesExpanded,
+                            topologyExpanded: nextExpanded
+                        )
+                    )
                 )
                 monitor.toggleTopologyExpansion()
             }
@@ -188,16 +643,33 @@ struct MenuBarView: View {
             RevealViewportLayout(height: disclosureMotion.presentation.topologyHeight) {
                 VStack(spacing: 0) {
                     Rectangle()
-                        .fill(Color.primary.opacity(0.065))
-                        .frame(height: 0.5)
+                        .fill(palette.rowSeparator(for: .topology))
+                        .frame(height: 0.75)
                         .padding(.horizontal, 10)
 
-                    topologyContent
-                        .frame(height: 270)
-                        .padding(7)
+                    Group {
+                        if monitor.topologyNodes.isEmpty {
+                            emptyState(
+                                symbol: "chart.dots.scatter",
+                                message: monitor.topologyError ?? "拓扑信息暂不可用"
+                            )
+                            .frame(height: 180)
+                        } else {
+                            TopologyView(monitor: monitor, palette: palette)
+                        }
+                    }
+                    .padding(8)
+                }
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: SectionDetailHeightKey.self,
+                            value: [.topology: geo.size.height]
+                        )
+                    }
                 }
             }
-            .opacity(disclosureMotion.presentation.topologyHeight > 0 ? 1 : 0)
+            .opacity(disclosureMotion.presentation.topologyHeight > 1 ? 1 : 0)
             .clipped()
             .allowsHitTesting(monitor.topologyExpanded)
             .accessibilityHidden(!monitor.topologyExpanded)
@@ -206,288 +678,604 @@ struct MenuBarView: View {
                 transaction.disablesAnimations = true
             }
         }
-        .panelCard(tint: Color.purple.opacity(0.014))
+        .themedCard(palette: palette, module: .topology)
     }
 
-    private func moduleHeader(
-        title: String,
-        symbol: String,
-        accent: Color,
-        summary: String,
-        expanded: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: symbol)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(accent)
-                    .frame(width: 24, height: 24)
-                    .background(accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+    // MARK: - Error Card & Footer Controls
 
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
+    private func inlineErrorCard(_ message: String) -> some View {
+        let danger = palette.dangerTint
+        return HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(danger)
 
-                Spacer()
+            Text(message)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(palette.primaryText)
+                .lineLimit(2)
 
-                Text(summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
 
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .rotationEffect(expanded ? .degrees(90) : .zero)
+            Button {
+                monitor.copyToPasteboard(message)
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(palette.captionText)
             }
-            .padding(.horizontal, 10)
-            .frame(height: 42)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .help("复制错误信息")
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .themedCard(palette: palette, module: .service, accentOverride: danger)
     }
 
-    @ViewBuilder
-    private var nodeList: some View {
-        if monitor.remotePeers.isEmpty {
-            emptyState(
-                symbol: "dot.radiowaves.left.and.right",
-                message: monitor.health == .running ? "暂无远程节点" : "节点信息不可用"
-            )
-            .frame(height: 94)
-        } else {
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(monitor.remotePeers) { peer in
-                        PeerRow(peer: peer, relayDescription: monitor.relayDescription(for: peer))
-
-                        if peer.id != monitor.remotePeers.last?.id {
-                            Rectangle()
-                                .fill(Color.primary.opacity(0.055))
-                                .frame(height: 0.5)
-                                .padding(.leading, 44)
-                        }
-                    }
-                }
-            }
-            .scrollIndicators(.never)
-            .frame(height: peerListHeight)
-        }
-    }
-
-    @ViewBuilder
-    private var topologyContent: some View {
-        if monitor.topologyNodes.isEmpty {
-            emptyState(symbol: "chart.dots.scatter", message: monitor.topologyError ?? "拓扑信息不可用")
-        } else {
-            TopologyView(monitor: monitor)
-        }
-    }
-
-    private var peerListHeight: CGFloat {
-        min(CGFloat(monitor.remotePeers.count) * 50, 200)
-    }
-
-    private var nodesDetailHeight: CGFloat {
-        (monitor.remotePeers.isEmpty ? 94 : peerListHeight) + 0.5
-    }
-
-    private var topologyDetailHeight: CGFloat { 284.5 }
-
-    private var serviceControls: some View {
+    private var serviceControlsFooter: some View {
         HStack(spacing: 6) {
             if let action = monitor.currentAction {
                 HStack(spacing: 7) {
                     ProgressView().controlSize(.small)
                     Text(action.progressTitle)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.secondaryText)
                 }
                 .frame(maxWidth: .infinity, minHeight: 32)
-                .panelCard(cornerRadius: 10)
+                .themedCard(palette: palette, module: .service)
             } else {
                 switch monitor.health {
                 case .running, .degraded:
-                    operationButton("重启服务", symbol: "arrow.clockwise", tint: .blue) { monitor.restart() }
-                    operationButton("停止服务", symbol: "stop.fill", tint: .red) { monitor.stop() }
+                    if monitor.serviceDomain == .rpcDirect {
+                        Button {
+                            onOpenSettings()
+                        } label: {
+                            Label("外部进程托管 · 设置", systemImage: "slider.horizontal.3")
+                        }
+                        .buttonStyle(PanelFooterButtonStyle(palette: palette))
+                    } else {
+                        Button {
+                            monitor.restart()
+                        } label: {
+                            Label("重启服务", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(PanelFooterButtonStyle(palette: palette, accentTint: palette.moduleTint(for: .nodes)))
+
+                        Button {
+                            monitor.stop()
+                        } label: {
+                            Label("停止服务", systemImage: "stop.fill")
+                        }
+                        .buttonStyle(PanelFooterButtonStyle(palette: palette, accentTint: palette.dangerTint))
+                    }
                 case .stopped:
-                    operationButton("启动服务", symbol: "play.fill", tint: .green) { monitor.start() }
+                    Button {
+                        monitor.start()
+                    } label: {
+                        Label("启动服务", systemImage: "play.fill")
+                    }
+                    .buttonStyle(PanelFooterButtonStyle(palette: palette, accentTint: palette.directTint))
+
+                    Button {
+                        onOpenSettings()
+                    } label: {
+                        Label("设置", systemImage: "gearshape")
+                    }
+                    .buttonStyle(PanelFooterButtonStyle(palette: palette))
                 case .checking:
                     HStack(spacing: 7) {
                         ProgressView().controlSize(.small)
-                        Text("正在检查服务")
+                        Text("正在检测 EasyTier 服务")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.secondaryText)
                     }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 32)
-                    .panelCard(cornerRadius: 10)
+                    .themedCard(palette: palette, module: .service)
                 case .notInstalled:
-                    Label("未找到 EasyTier 系统服务", systemImage: "questionmark.circle")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 32)
-                        .panelCard(cornerRadius: 10)
+                    Button {
+                        monitor.refreshNow()
+                    } label: {
+                        Label("重新检测", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(PanelFooterButtonStyle(palette: palette, accentTint: palette.moduleTint(for: .nodes)))
+
+                    Button {
+                        onOpenSettings()
+                    } label: {
+                        Label("配置服务", systemImage: "gearshape")
+                    }
+                    .buttonStyle(PanelFooterButtonStyle(palette: palette))
                 }
+
+                Button {
+                    monitor.quit()
+                } label: {
+                    Image(systemName: "power")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.secondaryText)
+                        .frame(width: 34, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PanelFooterCompactIconStyle(palette: palette))
+                .help("退出 EasyTier 状态")
             }
         }
     }
 
-    private func operationButton(
-        _ title: String,
-        symbol: String,
-        tint: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: symbol)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(tint)
-                .frame(maxWidth: .infinity, minHeight: 32)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .panelCard(tint: tint.opacity(0.025), cornerRadius: 10)
-    }
+    // MARK: - Helpers
 
-    private var utilityFooter: some View {
-        HStack(spacing: 8) {
-            Toggle(
-                "登录时启动应用",
-                isOn: Binding(
-                    get: { monitor.launchAtLoginEnabled },
-                    set: { monitor.setLaunchAtLogin($0) }
+    private func toggleAllWithAnimation() {
+        let allExpanded = monitor.serviceExpanded && monitor.nodesExpanded && monitor.topologyExpanded
+        let targetExpanded = !allExpanded
+        animatePanelExpansion(
+            PanelExpansionRequest(
+                disclosures: [
+                    .service: targetExpanded ? serviceDetailHeight : 0,
+                    .nodes: targetExpanded ? nodesDetailHeight : 0,
+                    .topology: targetExpanded ? topologyDetailHeight : 0,
+                ],
+                targetWindowHeight: targetWindowHeight(
+                    serviceExpanded: targetExpanded,
+                    nodesExpanded: targetExpanded,
+                    topologyExpanded: targetExpanded
                 )
             )
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .font(.caption)
-
-            if monitor.launchAtLoginRequiresApproval {
-                Button("需要批准") { monitor.openLoginItemsSettings() }
-                    .buttonStyle(.link)
-                    .font(.caption2)
-            }
-
-            Spacer()
-
-            Button {
-                monitor.quit()
-            } label: {
-                Image(systemName: "power")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 22)
-            }
-            .buttonStyle(.plain)
-            .help("退出")
-        }
-        .padding(.horizontal, 8)
-        .frame(height: 30)
-    }
-
-    private func metric(title: String, value: String, monospaced: Bool = false) -> some View {
-        VStack(spacing: 2) {
-            Text(value)
-                .font(monospaced
-                    ? .system(size: 11, weight: .medium, design: .monospaced)
-                    : .system(size: 12, weight: .semibold, design: .rounded))
-                .lineLimit(1)
-                .minimumScaleFactor(0.72)
-            Text(title)
-                .font(.system(size: 9))
-                .foregroundStyle(.tertiary)
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private var metricDivider: some View {
-        Rectangle()
-            .fill(Color.primary.opacity(0.07))
-            .frame(width: 0.5, height: 25)
-    }
-
-    private var connectionSummary: String {
-        let relayedCount = monitor.remotePeers.filter {
-            monitor.relayDescription(for: $0) != nil || $0.isRelay
-        }.count
-        guard relayedCount > 0 else { return monitor.remotePeers.isEmpty ? "—" : "全部直连" }
-        return "\(relayedCount) 个中继"
-    }
-
-    private var topologySummary: String {
-        guard !monitor.topologyNodes.isEmpty else { return "暂无数据" }
-        return "\(monitor.topologyNodes.count) 节点 · \(monitor.topologyEdges.count) 连接"
+        )
+        monitor.toggleAllSections()
     }
 
     private func emptyState(symbol: String, message: String) -> some View {
         VStack(spacing: 7) {
             Image(systemName: symbol)
                 .font(.system(size: 18, weight: .light))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(palette.captionText)
             Text(message)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.secondaryText)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func inlineMessage(_ message: String, symbol: String) -> some View {
-        Label(message, systemImage: symbol)
-            .font(.caption2)
-            .foregroundStyle(.orange)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .panelCard(tint: Color.orange.opacity(0.055), cornerRadius: 10)
+    private func natColor(_ nat: String?) -> Color {
+        guard let nat else { return palette.captionText }
+        if nat.localizedCaseInsensitiveContains("Symmetric") { return palette.relayTint }
+        if nat == "—" || nat.localizedCaseInsensitiveContains("Unknown") { return palette.captionText }
+        return palette.directTint
     }
 }
 
-private struct PeerRow: View {
-    let peer: Peer
-    let relayDescription: String?
+// MARK: - Card Headers (36pt Compact Layout)
 
-    private var accentColor: Color {
-        relayDescription == nil && !peer.isRelay ? .green : .orange
+private struct ServiceCardHeader: View {
+    @ObservedObject var monitor: ServiceMonitor
+    let palette: PanelPalette
+    let accent: Color
+    let expanded: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    private var primaryReading: String {
+        if let ip = monitor.localPeer?.cleanIPv4, !ip.isEmpty, monitor.health == .running {
+            return ip
+        }
+        return monitor.health.title
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            ZStack {
-                Circle().fill(accentColor.opacity(0.12))
-                Image(systemName: peer.connectionSymbol)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(accentColor)
-            }
-            .frame(width: 26, height: 26)
+        Button(action: action) {
+            HStack(spacing: 10) {
+                ModuleHeaderIcon(systemName: monitor.health.symbolName, tint: accent, palette: palette)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(peer.hostname)
-                    .font(.system(size: 12, weight: .medium))
-                    .lineLimit(1)
-                Text(peer.ipv4)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-            }
+                HStack(spacing: 6) {
+                    Text("本机")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.secondaryText)
+                        .frame(minWidth: PanelLayoutMetrics.titleSlotWidth, alignment: .leading)
+                        .lineLimit(1)
 
-            Spacer(minLength: 8)
-
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(peer.latMS == "-" ? "—" : "\(peer.latMS) ms")
-                    .font(.system(size: 11, weight: .medium, design: .rounded))
-                    .monospacedDigit()
-                HStack(spacing: 5) {
-                    Text(connectionDetail).foregroundStyle(accentColor)
-                    Text("↓\(peer.rxBytes)  ↑\(peer.txBytes)").foregroundStyle(.tertiary)
+                    Text(primaryReading)
+                        .font(.system(size: 12.5, weight: .semibold, design: monitor.localPeer != nil ? .monospaced : .default))
+                        .monospacedDigit()
+                        .foregroundStyle(monitor.health == .running ? palette.valueText : accent)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .overlay(alignment: .trailing) {
+                            RowExpandChevronHint(isVisible: hovering, isExpanded: expanded, palette: palette)
+                                .offset(x: 13)
+                        }
                 }
-                .font(.system(size: 9))
-                .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                if monitor.health == .running {
+                    PairedHeaderReadings(palette: palette) {
+                        MetricLabelPill(
+                            title: "上传",
+                            value: RateFormatter.format(bytesPerSecond: monitor.totalTxRate),
+                            palette: palette
+                        )
+                        MetricLabelPill(
+                            title: "下载",
+                            value: RateFormatter.format(bytesPerSecond: monitor.totalRxRate),
+                            palette: palette
+                        )
+                    }
+                } else {
+                    Text(monitor.health.shortLabel)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(accent.opacity(0.14), in: Capsule())
+                }
             }
+            .padding(.leading, 10)
+            .padding(.trailing, 5)
+            .frame(height: PanelLayoutMetrics.rowHeaderHeight)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 10)
-        .frame(height: 50)
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct NodesCardHeader: View {
+    @ObservedObject var monitor: ServiceMonitor
+    @ObservedObject var settings: AppSettings
+    let palette: PanelPalette
+    let accent: Color
+    let summary: String
+    let expanded: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    private var avgLatencyText: String {
+        guard let avg = monitor.averageLatencyMS else { return summary }
+        return "\(monitor.remotePeers.count) · \(Int(avg.rounded())) ms"
     }
 
-    private var connectionDetail: String {
-        if let relayDescription { return relayDescription }
-        return peer.tunnelProto.isEmpty ? peer.connectionLabel : peer.tunnelProto
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                ModuleHeaderIcon(systemName: "server.rack", tint: accent, palette: palette)
+
+                HStack(spacing: 6) {
+                    Text("节点")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.secondaryText)
+                        .frame(minWidth: PanelLayoutMetrics.titleSlotWidth, alignment: .leading)
+                        .lineLimit(1)
+
+                    Text(monitor.remotePeers.isEmpty ? summary : avgLatencyText)
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.valueText)
+                        .lineLimit(1)
+                        .overlay(alignment: .trailing) {
+                            RowExpandChevronHint(isVisible: hovering, isExpanded: expanded, palette: palette)
+                                .offset(x: 13)
+                        }
+                }
+
+                Spacer(minLength: 6)
+
+                if !monitor.latencyHistory.isEmpty {
+                    PanelHistoryChart(
+                        samples: monitor.latencyHistory,
+                        tint: accent,
+                        palette: palette,
+                        style: settings.historyChartStyle
+                    )
+                    .help("平均延迟历史波动（最近 24 次采样）")
+                } else {
+                    Text(summary)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.captionText)
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 10)
+            .frame(height: PanelLayoutMetrics.rowHeaderHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct TopologyCardHeader: View {
+    @ObservedObject var monitor: ServiceMonitor
+    let palette: PanelPalette
+    let accent: Color
+    let summary: String
+    let expanded: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                ModuleHeaderIcon(
+                    systemName: "point.3.connected.trianglepath.dotted",
+                    tint: accent,
+                    palette: palette
+                )
+
+                HStack(spacing: 6) {
+                    Text("拓扑")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.secondaryText)
+                        .frame(minWidth: PanelLayoutMetrics.titleSlotWidth, alignment: .leading)
+                        .lineLimit(1)
+
+                    Text(summary)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.valueText)
+                        .lineLimit(1)
+                        .overlay(alignment: .trailing) {
+                            RowExpandChevronHint(isVisible: hovering, isExpanded: expanded, palette: palette)
+                                .offset(x: 13)
+                        }
+                }
+
+                Spacer(minLength: 6)
+
+                if !monitor.remotePeers.isEmpty {
+                    let directRatio = Int((Double(monitor.directPeersCount) / Double(monitor.remotePeers.count) * 100).rounded())
+                    Text("直连 \(directRatio)%")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(monitor.relayedPeersCount == 0 ? palette.directTint : palette.relayTint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(palette.rowGrooveFill, in: Capsule())
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 10)
+            .frame(height: PanelLayoutMetrics.rowHeaderHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+// MARK: - Interactive Peer Row
+
+private struct PeerRowView: View {
+    let peer: Peer
+    let rate: PeerTrafficRate?
+    let relayDescription: String?
+    let route: RouteInfo?
+    let isExpanded: Bool
+    let palette: PanelPalette
+    let onToggleExpand: () -> Void
+    let onCopy: (String) -> Void
+
+    @State private var hovering = false
+
+    private var isRelayed: Bool {
+        relayDescription != nil || peer.isRelay
+    }
+
+    private var accentColor: Color {
+        isRelayed ? palette.relayTint : palette.directTint
+    }
+
+    private var latencyColor: Color {
+        palette.latencyTint(for: peer.numericLatency)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 9) {
+                ZStack {
+                    Circle().fill(accentColor.opacity(0.16))
+                    Image(systemName: peer.connectionSymbol)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accentColor)
+                }
+                .frame(width: 24, height: 24)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(peer.displayHostname)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(palette.primaryText)
+                            .lineLimit(1)
+
+                        if !peer.tunnelProto.isEmpty, peer.tunnelProto != "-" {
+                            Text(peer.tunnelProto.uppercased())
+                                .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(accentColor)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        CopyableIPBadge(ip: peer.cleanIPv4, palette: palette, onCopy: onCopy)
+
+                        if let relayDescription {
+                            Text(relayDescription)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(palette.relayTint)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(peer.latMS == "-" ? "—" : "\(peer.latMS) ms")
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(latencyColor)
+
+                    if let rate, rate.totalBytesPerSec > 0.5 {
+                        Text("↑\(RateFormatter.compactMenuBarRate(bytesPerSecond: rate.txBytesPerSec)) ↓\(RateFormatter.compactMenuBarRate(bytesPerSecond: rate.rxBytesPerSec))")
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.secondaryText)
+                            .lineLimit(1)
+                    } else {
+                        Text("↓\(peer.rxBytes)  ↑\(peer.txBytes)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(palette.captionText)
+                            .lineLimit(1)
+                    }
+                }
+
+                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(palette.captionText.opacity(hovering || isExpanded ? 0.85 : 0.25))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7.5)
+            .background(hovering ? palette.trackFill.opacity(0.55) : .clear)
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
+            .onTapGesture {
+                onToggleExpand()
+            }
+
+            if isExpanded {
+                MetricDetailGrid(
+                    items: peerDetailTiles,
+                    palette: palette,
+                    onCopy: onCopy
+                )
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+                .padding(.top, 2)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: isExpanded)
+    }
+
+    private var peerDetailTiles: [DetailTileItem] {
+        var tiles: [DetailTileItem] = [
+            DetailTileItem(
+                id: "ip",
+                label: "IP 地址",
+                value: peer.cleanIPv4,
+                copyValue: peer.cleanIPv4
+            ),
+            DetailTileItem(
+                id: "loss",
+                label: "丢包率",
+                value: peer.lossRate == "-" ? "—" : peer.lossRate,
+                valueColor: (peer.numericLossPercent ?? 0) > 1 ? palette.relayTint : palette.directTint
+            ),
+            DetailTileItem(
+                id: "nat",
+                label: "NAT 类型",
+                value: peer.cleanNATType,
+                valueColor: peer.cleanNATType.localizedCaseInsensitiveContains("Symmetric")
+                    ? palette.relayTint
+                    : palette.secondaryText
+            ),
+            DetailTileItem(
+                id: "version",
+                label: "版本",
+                value: peer.cleanVersion
+            ),
+            DetailTileItem(
+                id: "rx",
+                label: "累计接收",
+                value: peer.rxBytes
+            ),
+            DetailTileItem(
+                id: "tx",
+                label: "累计发送",
+                value: peer.txBytes
+            ),
+        ]
+
+        if let route, route.isRelayed {
+            tiles.append(
+                DetailTileItem(
+                    id: "route",
+                    label: "中继路由",
+                    value: "经 \(route.nextHopHostname) (\(route.pathLength) 跳 · \(route.pathLatency) ms)",
+                    valueColor: palette.relayTint,
+                    monospaced: false,
+                    span: 2
+                )
+            )
+        }
+        return tiles
+    }
+}
+
+private struct PanelFooterCompactIconStyle: ButtonStyle {
+    let palette: PanelPalette
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let radius = max(9, palette.style.rowRadius - 1)
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+
+        let base = configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovering)
+
+        if #available(macOS 26.0, *), palette.style == .liquidVivid {
+            base.glassEffect(.regular.tint(palette.accentSecondary.opacity(hovering ? 0.18 : 0.05)).interactive(), in: shape)
+        } else {
+            base
+                .background {
+                    ZStack {
+                        PanelRowMaterial(cornerRadius: radius).opacity(0.7)
+                        shape.fill(palette.secondaryText.opacity(configuration.isPressed ? 0.18 : (hovering ? 0.10 : 0.03)))
+                    }
+                    .clipShape(shape)
+                }
+                .overlay {
+                    shape.strokeBorder(palette.cardBorderColor, lineWidth: 0.6)
+                }
+        }
+    }
+}
+
+// MARK: - PreferenceKeys
+
+private struct HeaderHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 26
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
+private struct FooterHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 32
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
+private struct ErrorHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
+private struct SectionDetailHeightKey: PreferenceKey {
+    static var defaultValue: [PanelDisclosure: CGFloat] = [:]
+    static func reduce(value: inout [PanelDisclosure: CGFloat], nextValue: () -> [PanelDisclosure: CGFloat]) {
+        value.merge(nextValue()) { _, new in new }
     }
 }
