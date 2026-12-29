@@ -72,11 +72,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             : NSStatusItem.variableLength
         button.image = MenuBarIconRenderer.statusImage(for: monitor, settings: settings, button: button)
 
+        // Never assign NSStatusBarButton.toolTip: on macOS 27, AppKit's NSToolTipManager can leave
+        // status bar tooltips stuck on screen or jump them to the pointer when updated dynamically.
+        button.toolTip = nil
         if monitor.health == .running {
             let avgText = monitor.averageLatencyMS.map { " · 平均延迟 \(Int($0.rounded())) ms" } ?? ""
-            button.toolTip = "EasyTier：\(monitor.remotePeers.count) 个在线节点\(avgText)"
+            button.setAccessibilityTitle("EasyTier：\(monitor.remotePeers.count) 个在线节点\(avgText)")
         } else {
-            button.toolTip = "EasyTier：\(monitor.health.title)"
+            button.setAccessibilityTitle("EasyTier：\(monitor.health.title)")
         }
     }
 

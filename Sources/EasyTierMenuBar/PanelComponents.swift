@@ -319,7 +319,7 @@ struct MetricTile: View {
                         NSCursor.arrow.set()
                     }
                 }
-                .help("点击复制 \(item.label)")
+                .accessibilityHint("点击复制 \(item.label)")
             } else {
                 tileContent(calmColor: calmColor)
             }
@@ -446,7 +446,7 @@ struct CopyableIPBadge: View {
                 NSCursor.arrow.set()
             }
         }
-        .help("点击复制 IP：\(ip)")
+        .accessibilityHint("点击复制 IP：\(ip)")
         .animation(.easeOut(duration: 0.12), value: copied)
         .animation(.easeOut(duration: 0.12), value: hovering)
     }

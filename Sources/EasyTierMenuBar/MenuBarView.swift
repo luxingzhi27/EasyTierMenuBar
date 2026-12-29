@@ -261,7 +261,7 @@ struct MenuBarView: View {
                 Spacer(minLength: 4)
             }
             .contentShape(Rectangle())
-            .help("双击展开或收起全部模块")
+            .accessibilityHint("双击展开或收起全部模块")
             .onTapGesture(count: 2) {
                 toggleAllWithAnimation()
             }
@@ -281,7 +281,7 @@ struct MenuBarView: View {
                         )
                 }
                 .buttonStyle(QuickIconButtonStyle(tint: palette.secondaryText, active: false, palette: palette))
-                .help("立即刷新")
+                .accessibilityLabel("立即刷新")
                 .disabled(monitor.isRefreshing)
 
                 Button {
@@ -297,7 +297,7 @@ struct MenuBarView: View {
                         palette: palette
                     )
                 )
-                .help(monitor.isPanelPinned ? "取消钉住面板" : "钉住为悬浮窗（可拖动）")
+                .accessibilityLabel(monitor.isPanelPinned ? "取消钉住面板" : "钉住为悬浮窗")
 
                 Button {
                     onOpenSettings()
@@ -306,7 +306,7 @@ struct MenuBarView: View {
                         .font(.system(size: 11, weight: .semibold))
                 }
                 .buttonStyle(QuickIconButtonStyle(tint: palette.secondaryText, active: false, palette: palette))
-                .help("偏好设置")
+                .accessibilityLabel("偏好设置")
             }
         }
         .padding(.horizontal, 8)
@@ -705,7 +705,7 @@ struct MenuBarView: View {
                     .foregroundStyle(palette.captionText)
             }
             .buttonStyle(.plain)
-            .help("复制错误信息")
+            .accessibilityLabel("复制错误信息")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -797,7 +797,7 @@ struct MenuBarView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(PanelFooterCompactIconStyle(palette: palette))
-                .help("退出 EasyTier 状态")
+                .accessibilityLabel("退出 EasyTier 状态")
             }
         }
     }
@@ -968,7 +968,7 @@ private struct NodesCardHeader: View {
                         palette: palette,
                         style: settings.historyChartStyle
                     )
-                    .help("平均延迟历史波动（最近 24 次采样）")
+                    .accessibilityLabel("平均延迟历史波动（最近 24 次采样）")
                 } else {
                     Text(summary)
                         .font(.system(size: 11, weight: .medium))
